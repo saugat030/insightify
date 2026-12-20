@@ -46,3 +46,6 @@ next-env.d.ts
 
 .env
 deploy/certs/
+
+# worker bundle (npm run build:worker)
+/dist

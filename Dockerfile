@@ -21,6 +21,33 @@ ARG BUILD_GOOGLE_CLIENT_ID
 ENV NEXT_PUBLIC_GOOGLE_CLIENT_ID=$BUILD_GOOGLE_CLIENT_ID
 RUN npm run build
 
+# --- worker image (BullMQ). Built with: target: worker. See docs/BACKGROUND_JOBS.md ---
+
+# runtime deps only; the worker bundle leaves node_modules imports external
+FROM node:22-alpine AS prod-deps
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev
+
+# esbuild our TS + @/ aliases into one file; no next build needed
+FROM node:22-alpine AS worker-build
+WORKDIR /app
+COPY --from=deps /app/node_modules ./node_modules
+COPY . .
+RUN npm run build:worker
+
+FROM node:22-alpine AS worker
+WORKDIR /app
+ENV NODE_ENV=production
+RUN addgroup -g 1001 -S nodejs && adduser -u 1001 -S worker -G nodejs
+# root-owned and read-only to the worker user; it never writes to disk
+COPY --from=prod-deps /app/node_modules ./node_modules
+COPY --from=worker-build /app/dist/worker.cjs ./worker.cjs
+USER worker
+CMD ["node", "worker.cjs"]
+
+# --- web image (default, last stage) ---
+
 # standalone output
 FROM node:22-alpine AS runner
 WORKDIR /app

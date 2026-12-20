@@ -431,6 +431,15 @@ TTLs, so under memory pressure Redis may evict them too — cache growth can
 silently weaken the limits. Either size `maxmemory` generously for the whole
 keyspace, or split limits and cache into two instances.
 
+### A second Redis for background jobs
+
+`docker-compose.yml` also runs `redis-queue` (BullMQ) and a `worker` service.
+That instance is deliberately configured the *opposite* way to this one —
+`noeviction` and AOF persistence, because an evicted or unsaved key there is a
+lost job — and it never shares this instance's settings. Its AOF lives in the
+`queue-data` volume. Details in [`BACKGROUND_JOBS.md`](./BACKGROUND_JOBS.md) §13
+and §16.
+
 ---
 
 ## 5. nginx

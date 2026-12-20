@@ -1,13 +1,15 @@
-# Development only. The Redis that `npm run dev` talks to.
+# Development only. The Redis instances that `npm run dev` and `npm run worker` talk to.
 #
 #   docker compose -f docker-compose.dev.yml up -d
 #
 # Production Redis lives in docker-compose.yml instead: password-protected, no
-# published port, reachable only by the web container over the compose network.
-# This one is published to loopback because `npm run dev` runs on the host.
+# published port, reachable only by the app containers over the compose network.
+# These are published to loopback because `npm run dev` runs on the host.
 #
-# Matches REDIS_URL=redis://localhost:6379 in .env.local - no password, because
-# nothing outside this machine can reach it.
+# Matches .env.local:
+#   REDIS_URL=redis://localhost:6379        (rate limiter)
+#   QUEUE_REDIS_URL=redis://localhost:6380  (BullMQ)
+# No passwords, because nothing outside this machine can reach them.
 
 name: insightify-dev
 
@@ -20,3 +22,16 @@ services:
     # 127.0.0.1, not 0.0.0.0 - otherwise everyone on your network can read it.
     ports: ["127.0.0.1:6379:6379"]
     restart: unless-stopped
+
+  # Separate from `redis`: queues must never be evicted and should survive a
+  # restart. See docs/BACKGROUND_JOBS.md §13.1.
+  redis-queue:
+    image: redis:7-alpine
+    container_name: dev-redis-queue
+    command: redis-server --maxmemory-policy noeviction --appendonly yes
+    ports: ["127.0.0.1:6380:6379"]
+    volumes: [queue-data:/data]
+    restart: unless-stopped
+
+volumes:
+  queue-data:
