@@ -33,6 +33,10 @@ yarn-error.log*
 # env files (can opt-in for committing if needed)
 .env*
 
+# Claude Code notes, in any folder: may hold local test logins (public repo)
+CLAUDE.md
+CLAUDE.local.md
+
 # vercel
 .vercel
 
