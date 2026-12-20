@@ -6,10 +6,15 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "worker": "tsx watch --clear-screen=false worker/index.ts",
+    "build:worker": "esbuild worker/index.ts --bundle --platform=node --target=node22 --format=cjs --packages=external --outfile=dist/worker.cjs",
+    "start:worker": "node dist/worker.cjs",
+    "queue:ping": "tsx scripts/queue-ping.ts"
   },
   "dependencies": {
     "@google/generative-ai": "^0.24.1",
+    "@next/env": "^16.2.9",
     "@radix-ui/react-alert-dialog": "^1.1.19",
     "@radix-ui/react-dialog": "^1.1.19",
     "@radix-ui/react-dropdown-menu": "^2.1.20",
@@ -27,6 +32,7 @@
     "axios": "^1.13.1",
     "baseline-browser-mapping": "^2.9.4",
     "bcryptjs": "^3.0.3",
+    "bullmq": "^6.7.10",
     "cheerio": "^1.1.2",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
@@ -63,9 +69,11 @@
     "@types/pdfmake": "^0.3.3",
     "@types/react": "^19",
     "@types/react-dom": "^19",
+    "esbuild": "^0.28.2",
     "eslint": "^9",
     "eslint-config-next": "16.0.1",
     "tailwindcss": "^4",
+    "tsx": "^4.23.15",
     "typescript": "^5"
   }
 }
