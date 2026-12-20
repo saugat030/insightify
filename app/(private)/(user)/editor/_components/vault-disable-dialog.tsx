@@ -77,8 +77,11 @@ export function VaultDisableDialog({
 
         <div className="space-y-1.5">
           <Label htmlFor="disable-confirm">
-            Type <span className="font-mono text-white">{CONFIRM_WORD}</span> to
-            continue
+            {/* One span: Label is flex with a gap, which spaces out bare text nodes. */}
+            <span>
+              Type <span className="font-mono text-white">{CONFIRM_WORD}</span>{" "}
+              to continue
+            </span>
           </Label>
           <Input
             id="disable-confirm"
