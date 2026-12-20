@@ -6,8 +6,10 @@
 > The key is derived from a **vault passphrase** the server never receives and
 > cannot reset.
 
-- **Status:** implemented (v1)
-- **Branch:** `refactor/layout-shift`
+- **Status:** implemented (v1), plus the toggle fixes listed in
+  [§12.1](#121-bugs-fixed-since-v1)
+- **Where:** on `main`. v1 was merged in PR #1 (`refactor/layout-shift`), the
+  toggle fixes in PR #2 (`fix/vault-encryption-toggle`).
 - **Scope:** per-document encryption toggle inside the existing tabbed editor
 - **Security claim this enables:** *"Your encrypted secrets are locked with a key
   derived from a passphrase we never receive. We cannot decrypt them, and we
@@ -612,6 +614,7 @@ setup(passphrase)                                          hooks/useVault.tsx
 
 dialog onComplete → handleVaultReady()                     editor/page.tsx
    └─ pendingEncryptRef is set → clear it → enableEncryptionForActive()
+        ├─ cancelPendingSave()   (drop any debounced plaintext save)
         ├─ ENCRYPTION #2  encryptContent(markdown)
         │     = encryptString(markdown, key)     ──▶ { nonce₂, ciphertext₂ }
         ├─ local state: encrypted = true, content = ciphertext₂, nonce = nonce₂
@@ -707,9 +710,12 @@ Setup or unlock succeeds → handleVaultReady()
    └─ pendingEncrypt set            → clear it, then enableEncryptionForActive()
 
 Click "Encrypted" on an encrypted tab → handleToggleEncryption()
-   ├─ doc locked   → open the unlock dialog (Flow 2); nothing is saved
+   ├─ doc locked   → open the unlock dialog (Flow 2); nothing is saved.
+   │                 Unlocking only decrypts the doc into the editor; click
+   │                 "Encrypted" again to turn encryption off.
    └─ doc unlocked → open VaultDisableDialog
-                       user must type "confirm" → disableEncryptionForActive()
+                       user must type "confirm" (exact, case-sensitive;
+                       surrounding spaces ignored) → disableEncryptionForActive()
                          cancel any pending auto-save
                          PUT { content: <current markdown buffer>, encrypted: false, nonce: null }
                          (the server clears `nonce`)
@@ -857,8 +863,10 @@ Persists the material produced in the browser at setup. **No crypto server-side.
     "vaultVerifier": { "nonce": "<base64>", "ciphertext": "<base64>" }
   }
   ```
-- **Validation:** shape only (types + non-empty). The server never inspects
-  *meaning* — it cannot understand these values.
+- **Validation:** shape only. `vaultSalt` must be a non-empty string, the three
+  `vaultKdf` values numbers, and both `vaultVerifier` values strings (an empty
+  string passes). The server never inspects *meaning* — it cannot understand
+  these values.
 - **Responses:** `201` with the stored fields · `409` if the vault is already set
   up (setup is not re-runnable — re-deriving from a new passphrase would orphan
   existing entries) · `400` invalid payload · `401` unauthorized.
@@ -889,14 +897,16 @@ Persists the material produced in the browser at setup. **No crypto server-side.
   "title": "My note",   // always plaintext
   "content": "…",       // ciphertext when encrypted, else raw markdown
   "encrypted": true,
-  "nonce": "<base64>"   // required when encrypted; cleared to null when not
+  "nonce": "<base64>"   // sent with every encrypted save; cleared to null when not
 }
 ```
 
-Server behavior: when `encrypted` is truthy it stores `nonce`; when falsy it
-forces `nonce = null`. On `PUT`, the encryption fields are only written when the
-client provides `encrypted`, so partial saves stay backward-safe. **The route
-performs no crypto** — it is pass-through storage gated by the existing JWT check.
+Server behavior: when `encrypted` is truthy it stores `nonce` (or `null` if the
+client left it out — the server does not reject an encrypted save without a
+nonce; the editor always sends one); when falsy it forces `nonce = null`. On
+`PUT`, the encryption fields are only written when the client provides
+`encrypted`, so partial saves stay backward-safe. **The route performs no
+crypto** — it is pass-through storage gated by the existing JWT check.
 
 ---
 
@@ -911,10 +921,12 @@ Session-scoped React context that owns the key lifecycle.
   boolean `isUnlocked` flag drives re-renders instead.
 - **Never persisted:** the key/passphrase are never written to `localStorage`
   (persistent, XSS-readable) or cookies (sent to server). Memory only.
-- **Cleared automatically:** on logout / user switch the key is dropped; on `lock()`
-  the key buffer is zeroed (`fill(0)`) before the reference is released. Nothing
-  in the UI calls `lock()` yet, so in practice the key lives until logout or a
-  page refresh.
+- **Cleared automatically:** the provider drops the key when `useAuth()` reports
+  no user (logout), and the whole provider unmounts when the browser leaves the
+  user area (for example to `/login`), which discards the key with it. On
+  `lock()` the key buffer is zeroed (`fill(0)`) before the reference is released.
+  Nothing in the UI calls `lock()` yet, so in practice the key lives until
+  logout, leaving the user area, or a page refresh.
 - **Mounted at:** [`app/(private)/(user)/layout.tsx`](<../app/(private)/(user)/layout.tsx>)
   so the unlocked key survives navigation between the editor and other user pages
   within a session.
@@ -953,7 +965,7 @@ This gate is one of the two bounds on offline guessing against the verifier
 | --- | --- | --- |
 | `VaultSetupDialog` | `editor/_components/vault-setup-dialog.tsx` | One-time setup: choose/generate passphrase, confirm twice, live strength meter, the "no reset / permanent loss" warning + explicit acknowledgement checkbox, copy/generate buttons. |
 | `VaultUnlockDialog` | `editor/_components/vault-unlock-dialog.tsx` | Enter passphrase → `unlock()`; "Incorrect passphrase" on failure; Enter-to-submit. |
-| `VaultDisableDialog` | `editor/_components/vault-disable-dialog.tsx` | Confirms turning encryption off: warns the doc will be stored as plaintext; the button stays disabled until the user types `confirm`. |
+| `VaultDisableDialog` | `editor/_components/vault-disable-dialog.tsx` | Confirms turning encryption off: warns the doc will be stored as plaintext; the button stays disabled until the user types `confirm` (exact, case-sensitive). Enter submits; the dialog can't be dismissed while the save is in flight. |
 | Editor integration | `editor/page.tsx` | Per-tab encrypt toggle, encrypt-on-save, decrypt-on-load, locked overlay, encrypted tab indicator (lock icon). |
 
 ### 7.4 Editor state handling (the tricky part)
@@ -1073,23 +1085,40 @@ XSS exposure) — it could be an explicit opt-in later.
 
 ## 11. Verification performed
 
+### At v1
+
 | Check | Result |
 | --- | --- |
-| **Crypto round-trip** (standalone Node test mirroring `crypto.ts`) | **9/9 pass** — verifier decrypts with correct key; wrong passphrase fails loudly; tampered ciphertext rejected; content round-trips; fresh nonce per save; both encryptions decrypt to same plaintext. |
-| Argon2id INTERACTIVE derive time | ~142 ms |
+| **Crypto round-trip** (one-off Node script mirroring `crypto.ts`; not committed to the repo) | **9/9 pass** — verifier decrypts with correct key; wrong passphrase fails loudly; tampered ciphertext rejected; content round-trips; fresh nonce per save; both encryptions decrypt to same plaintext. |
+| Argon2id INTERACTIVE derive time | ~142 ms (re-measured in Node in December 2026: ~139 ms) |
 | `tsc --noEmit` (whole project) | Clean |
-| `/editor` route compile + serve (Turbopack) | `200` (then client RoleGuard redirect to `/login` when unauthenticated) — vault client graph compiles cleanly |
-| Middleware scope | Matches only `/dashboard`,`/login`,`/register`,`/profile`; never touches vault routes → no server-side crypto |
-| Server-boundary grep | No API route/model/middleware imports the crypto module or provider logic |
+| Server-boundary grep | No API route, model or server-side lib imports the crypto module or provider; the only references are comments |
+
+The edge guard is now `proxy.ts` (Next.js 16's name for middleware). It covers
+every private page, `/editor` included, and only checks that the refresh-token
+cookie exists. Its matcher contains no `/api` paths, so it never runs on the
+vault routes and does no crypto.
+
+### With the PR #2 toggle fixes (live browser test)
+
+Run on a local dev server, signed in as a seeded test account. What the server
+stored was read from the `PUT /api/markdown` responses in the browser's network
+log:
+
+| Check | Result |
+| --- | --- |
+| Setup from **Encrypt** | Vault created; the doc switched to **Encrypted** and was saved with one `PUT`. |
+| Type, then **Encrypt** within 1.5 s ([§12.1](#121-bugs-fixed-since-v1) bug 2) | Exactly one `PUT`; the stored doc held base64 ciphertext, a `nonce` and `encrypted: true`, with no plaintext. No stray plaintext save followed. |
+| Refresh, then **Encrypted** on the locked doc (bug 1) | Unlock dialog opened; no `PUT` sent. After unlock the content decrypted intact. |
+| Turn-off dialog (item 4) | Button disabled for `confir`, enabled for `confirm`; confirming stored the full plaintext with `nonce: null`; **Cancel** sent nothing. |
+| `tsc --noEmit`, ESLint on the changed files | Clean (two older `exhaustive-deps` warnings in `page.tsx` remain). |
 
 ### Not yet verified (the gap)
 
-The **live end-to-end UI flow** (setup → lock via refresh → unlock → encrypted
-save → confirm the `PUT /api/markdown` body carries only `{ nonce, ciphertext }`)
-was **not** exercised, because that path is login-gated and needs a seeded MongoDB
-user. Recommended manual check once logged in: open the editor, click **Encrypt**,
-and inspect the `PUT /api/markdown` request in devtools — `content` should be
-base64 ciphertext with a `nonce`, and no plaintext should appear.
+- **The loading guard** (bug 3) was checked in code only. `GET /api/vault`
+  answers too fast locally to click during it.
+- **No automated tests.** The crypto round-trip script and the browser checks
+  above were one-off runs; nothing in the repo re-runs them.
 
 ---
 
@@ -1236,9 +1265,10 @@ client-side to render the tab bar and a fallback label while locked (e.g.
 - If you add fields to encrypted docs, decide explicitly whether each is
   plaintext metadata or must be encrypted client-side (default to encrypting
   anything sensitive).
-- Regenerate/verify the crypto behavior with a round-trip test after touching
-  `crypto.ts` (see §11).
+- After touching `crypto.ts`, re-check the crypto with a round-trip test
+  covering the cases listed in §11. The original script was not committed, so
+  this means writing one; adding it to the repo would close part of the §11 gap.
 
 ---
 
-*Last updated alongside the v1 implementation on branch `refactor/layout-shift`.*
+*Last updated after the PR #2 toggle fixes were merged into `main`.*
