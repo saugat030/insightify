@@ -20,7 +20,7 @@
 1. [Overview](#1-overview)
 2. [Security & threat model](#2-security--threat-model)
 3. [Cryptographic design](#3-cryptographic-design)
-4. [The three runtime flows](#4-the-three-runtime-flows)
+4. [The runtime flows](#4-the-runtime-flows)
 5. [Data model changes](#5-data-model-changes)
 6. [API reference](#6-api-reference)
 7. [Client architecture](#7-client-architecture)
@@ -130,6 +130,13 @@ can still see:
 The vault salt, KDF params, and verifier are also stored in clear. **This is
 safe** — they are public inputs; none of them reveals the passphrase.
 
+One caveat: whoever holds the verifier (a DB dump, or a stolen access token
+calling `GET /api/vault`) can **test passphrase guesses offline**, without the
+server noticing. That is inherent to any scheme where the browser checks the
+passphrase on its own; it is bounded by Argon2id's per-guess cost and the
+strength gate. [§3.4](#34-the-verifier-how-unlock-is-checked-without-the-server)
+explains why.
+
 ---
 
 ## 3. Cryptographic design
@@ -151,12 +158,14 @@ using a single vetted library, `libsodium-wrappers-sumo`. Nothing is hand-rolled
 - **Salt:** 16 bytes (`crypto_pwhash_SALTBYTES`), random per user, base64.
 - **Derived key:** 32 bytes (`crypto_secretbox_KEYBYTES`).
 - **Nonce:** 24 bytes (`crypto_secretbox_NONCEBYTES`), **fresh random per
-  encryption** — never reused with the same key.
+  encryption** — never reused with the same key. The salt and the nonce are easy
+  to confuse; [§3.8](#38-salt-vs-nonce) compares them.
 - **KDF cost:** `OPSLIMIT_INTERACTIVE` + `MEMLIMIT_INTERACTIVE` (~64 MB).
   Measured derive time ≈ **142 ms** on the dev machine.
   - The three cost values (`opsLimit`, `memLimit`, `alg`) are **stored on the User
     document** (`vaultKdf`) alongside the salt, so they can be raised in the future
     without breaking vaults created under the old params.
+    [§3.7](#37-kdf-agility-why-the-cost-parameters-are-stored-per-user) explains why.
 
 ### 3.3 The derivation formula
 
@@ -167,18 +176,145 @@ plaintext ──secretbox(key, random 24-byte nonce)──▶ { nonce, ciphertex
 
 ### 3.4 The verifier (how "unlock" is checked without the server)
 
-At setup, the browser encrypts a **known constant** — the string `"vault-ok"`
-(`VAULT_VERIFIER_PLAINTEXT`) — with the derived key and stores the resulting
-`{ nonce, ciphertext }` as `vaultVerifier`.
+#### The problem it solves
 
-On unlock, the browser re-derives the key from the typed passphrase and tries to
-decrypt the verifier:
+**Argon2id never reports a wrong passphrase.** It is a deterministic function:
+any input string produces *some* 32-byte key. A mistyped passphrase yields a
+different key that looks exactly as valid as the right one.
 
-- Decrypts to `"vault-ok"` → passphrase correct → key held for the session.
-- Decryption throws (Poly1305 auth failure) → **"Incorrect passphrase."**
+So at unlock the browser needs to answer *"is this the right key?"* before it
+trusts the key. Using a wrong key unchecked would cause two failures:
 
-**The server is never asked whether the passphrase is right.** It cannot verify or
-learn it; the verifier is opaque to it.
+- Every encrypted doc would fail to decrypt, and the app couldn't tell a typo
+  apart from corrupted data.
+- Worse, the next auto-save would re-encrypt the open doc under the wrong key.
+  From then on that doc would open only with the mistyped passphrase — silent
+  data loss.
+
+#### Why the usual answer doesn't apply
+
+A login form answers "is this password right?" **on the server**: the client
+sends the password, and the server compares it with a stored bcrypt hash. The
+vault can't do that. The passphrase must never reach the server, and a server
+that checks a passphrase has, by definition, seen it. The check has to run in
+the browser, using only material the server is allowed to hold.
+
+#### The mechanism: seal a known message once, try to open it later
+
+At **setup** (`setup()` in [`hooks/useVault.tsx`](../hooks/useVault.tsx)),
+right after deriving the real key:
+
+```
+key      = Argon2id(passphrase, salt, kdf)
+verifier = secretbox("vault-ok", key, random 24-byte nonce)   // → { nonce, ciphertext }
+```
+
+The verifier is stored on the User as `vaultVerifier`. Think of it as a locked
+box holding a note whose contents everyone already knows: `"vault-ok"`
+(`VAULT_VERIFIER_PLAINTEXT`).
+
+At **unlock** (`unlock()` in the same file):
+
+```
+candidate = Argon2id(typedPassphrase, vaultSalt, vaultKdf)   // same salt + params as setup
+ok        = verifyKey(vaultVerifier, candidate)
+```
+
+- **Right passphrase** → same salt, same params → same key → the box opens and
+  the note reads `"vault-ok"` → the key is kept in memory; the vault is unlocked.
+- **Wrong passphrase** → different key → the box won't open →
+  **"Incorrect passphrase."** Nothing is kept.
+
+#### What the verifier decrypts to
+
+`vaultVerifier`, the `{ nonce, ciphertext }` pair on `User`, **is** the sealed
+`"vault-ok"`. It is written once at setup and never rewritten.
+
+Decrypting it has exactly two possible outcomes:
+
+| Key used | Result |
+| --- | --- |
+| Correct (right passphrase) | Exactly `"vault-ok"`, every time |
+| Wrong (any other passphrase) | **No string at all.** libsodium throws before releasing any plaintext, and `verifyKey` returns `false` |
+
+There is no third outcome in which it "decrypts to some other string". The
+Poly1305 tag (next section) makes a wrong key fail outright instead of
+producing garbage.
+
+Every user's verifier seals the same text, yet the **stored bytes differ for
+each user**, because the ciphertext depends on that user's key and on a random
+nonce. Comparing verifiers across users therefore reveals nothing.
+
+The verifier is the opposite of a document's blob:
+
+| | `User.vaultVerifier` | `MarkdownDoc.content` + `nonce` |
+| --- | --- | --- |
+| Plaintext | Fixed and known in advance: `"vault-ok"` | The user's markdown; can be anything |
+| Written | Once, at setup | On every save, with a fresh nonce |
+| Purpose | Test whether a key is right | Store content |
+
+The fixed, known plaintext is exactly what makes the verifier work as a test:
+the browser knows in advance what it should see.
+
+#### The two failure paths in `verifyKey`
+
+```ts
+export async function verifyKey(verifier, key) {
+  try {
+    const decrypted = await decryptString(verifier, key);  // ① throws on a wrong key
+    return decrypted === VAULT_VERIFIER_PLAINTEXT;          // ② string compare
+  } catch {
+    return false;
+  }
+}
+```
+
+1. **Poly1305 authentication failure — the path a wrong passphrase actually
+   takes.** `secretbox` doesn't just scramble the data; it appends a 16-byte
+   Poly1305 **authentication tag**, a tamper seal computed *with the key*.
+   `crypto_secretbox_open_easy` recomputes that tag with the key it was given
+   **before** releasing any plaintext. A wrong key never reproduces the tag, so
+   libsodium throws and returns nothing; the `catch` turns that into `false`.
+   This is also why the vault can never "decrypt into garbage": with
+   authenticated encryption a wrong key yields an error, never scrambled output.
+2. **The `=== "vault-ok"` comparison — belt and braces.** If the tag verified,
+   the key is right and the plaintext *is* `"vault-ok"`. The comparison only
+   matters if a verifier were ever sealed over a different string (a bug, or a
+   future format change). In practice ① catches every wrong passphrase.
+
+#### "The server is never asked"
+
+Unlock makes **no network request**. `vaultSalt`, `vaultKdf` and
+`vaultVerifier` were fetched once by `VaultProvider` (`GET /api/vault`) when the
+page loaded; the derive → verify → accept loop then runs entirely in the
+browser. The server couldn't do the check even if it tried: it holds the locked
+box but not the key, and it never receives the passphrase.
+
+#### Is a public, known plaintext a weakness?
+
+Not for the cipher. XSalsa20-Poly1305 resists known-plaintext attacks: knowing
+what is inside the box reveals nothing about the key.
+
+What the verifier *does* hand anyone who holds it is an **offline guessing
+oracle**: guess a passphrase, run Argon2id, try the box, repeat — with no
+server to rate-limit them. That exposure is inherent. Any scheme that lets a
+browser check a passphrase on its own gives an attacker the same ability, and a
+single encrypted doc would serve just as well as the verifier. It is bounded by:
+
+- the **per-guess cost** of Argon2id (~64 MB of memory and ~140 ms each, see
+  §3.2), and
+- the **zxcvbn strength floor** at setup (§7.2), which keeps the search space
+  large.
+
+#### Why a dedicated verifier instead of test-decrypting a real document?
+
+- A user can have **zero** encrypted docs (right after setup, or after turning
+  encryption off everywhere). The verifier always exists.
+- It is tiny (8 bytes of plaintext + a 16-byte tag) and cheap to check.
+- It keeps *"is the passphrase right?"* separate from *"is this doc intact?"*.
+  Unlock succeeds on the verifier alone, so a corrupted doc surfaces as
+  "Failed to decrypt this document." rather than masquerading as a wrong
+  passphrase.
 
 ### 3.5 Public API of `crypto.ts`
 
@@ -204,23 +340,318 @@ grouped into dash-separated blocks, e.g. `K7QF2-9WXMB-3RTHV-8NPZ4-…`. This dou
 as a **recovery-key** style option: the user copies and stores it. zxcvbn scores
 it at maximum strength.
 
+### 3.7 KDF agility: why the cost parameters are stored per user
+
+#### Every input changes the key
+
+The key is never stored. It is re-derived on every unlock:
+
+```
+key = Argon2id(passphrase, salt, opsLimit, memLimit, alg)
+```
+
+Change **any** input and the output is a completely different key, including
+the cost parameters and the algorithm, not just the passphrase and the salt.
+Unlock must therefore use exactly the values that were used at setup.
+
+#### What would break if they were hardcoded
+
+Suppose the code hardcoded `INTERACTIVE`, and a later release raised it to
+`MODERATE` because devices got faster:
+
+1. An existing user types their **correct** passphrase.
+2. The new code derives with `MODERATE` and gets a different key.
+3. The verifier won't open, so the user sees **"Incorrect passphrase."**
+4. Every encrypted doc stays unreadable until the old numbers are shipped back.
+
+#### What "KDF agility" means
+
+**KDF agility** is the ability to change a key-derivation function's settings,
+or even its algorithm, for *new* vaults without breaking *existing* ones.
+Storing the parameters with each vault provides it:
+
+- `setup()` records whatever defaults are in force at that moment
+  (`defaultKdfParams()`).
+- `unlock()` derives with what is **stored** (`status.vaultKdf`), never with the
+  current defaults.
+
+So changing `defaultKdfParams()` affects only vaults created afterwards.
+
+#### Why per user and not one global value
+
+Today every user holds identical values, so per-user storage looks redundant.
+The values diverge as soon as the defaults change: a vault created before the
+change and one created after need different settings, and a single global value
+can't describe both. Each user's `vaultKdf` is the record of the settings
+**their** vault was created with. Users don't choose these values. Per-user
+storage also leaves room to give individual users stronger settings later
+(§13.4).
+
+#### Why `alg` is stored too
+
+libsodium's `crypto_pwhash_ALG_DEFAULT` is documented as the currently
+recommended algorithm, which can change between library versions. The code pins
+`ALG_ARGON2ID13` explicitly, and storing it as well means a later code change
+can't silently switch the algorithm under existing vaults.
+
+#### The same idea in the login password, done implicitly
+
+bcrypt has the same need and solves it by **embedding** its parameters in the
+string it stores. `User.password` holds hashes like this:
+
+```
+$2b$12$Qn9CcjQS.9O/DYf3PNHEsO40UvYBFciz1aralcSbqqeBQwl9dwN7.
+```
+
+| Part | Meaning |
+| --- | --- |
+| `$2b$` | bcrypt version |
+| `12$` | cost: 2¹² rounds, from `bcrypt.genSalt(12)` |
+| next 22 chars | the salt |
+| last 31 chars | the hash itself |
+
+`bcrypt.compare()` reads the cost and salt back out of the stored string before
+hashing the candidate password. Raising `genSalt(12)` to `genSalt(13)` therefore
+changes only *new* hashes; old ones keep verifying at cost 12. No separate
+"cost" column is needed, because the `password` field *is* the cost column.
+Argon2's standard encoded form does the same
+(`$argon2id$v=19$m=65536,t=2,p=1$<salt>$<hash>`).
+
+The vault can't use that trick. It calls libsodium's raw `crypto_pwhash`, which
+returns a bare 32-byte key rather than a self-describing string, and that key is
+the secret, so it is never stored. The parts bcrypt would embed (salt and cost)
+are therefore stored explicitly as `vaultSalt` and `vaultKdf`.
+
+#### Alternative: a version number
+
+Another way to get agility is to store `kdfVersion: 1` and keep a table in code
+(`1 → INTERACTIVE`, `2 → MODERATE`, …).
+
+- **Pro:** smaller, and the parameter choices stay in reviewed code.
+- **Con:** old table entries can never be deleted, and the stored value no
+  longer explains itself.
+
+Storing the three raw numbers costs a few bytes, explains itself, and leaks
+nothing: like the salt, they are public inputs.
+
+#### What this does not give you: cheap upgrades of existing vaults
+
+Stored parameters keep **old vaults working** under new defaults. Moving an
+**existing** vault onto new parameters is a different problem. New parameters
+derive a new key, and under the current design that key encrypts content
+directly, so every encrypted doc would have to be decrypted and re-encrypted.
+That is the same work as changing the passphrase (§13.1(a)). It becomes a
+one-blob operation only with the wrapped-master-key design of §13.1(b), where
+the KDF output protects nothing but one random master key.
+
+### 3.8 Salt vs nonce
+
+Both values are random, public and stored in the database, which makes them easy
+to mix up. They feed different primitives and follow opposite rules: **the salt
+must never change, and the nonce must never repeat.**
+
+| | Salt | Nonce |
+|---|---|---|
+| Used by | Argon2id (passphrase → key) | XSalsa20-Poly1305 (key + text → ciphertext) |
+| Size | 16 bytes | 24 bytes |
+| Created | once, at vault setup (`generateSalt`) | inside every `encryptString` call |
+| How many per user | **one**, forever | one per encryption: the verifier, plus every save of every doc |
+| Stored in | `User.vaultSalt` | `User.vaultVerifier.nonce` and each `MarkdownDoc.nonce` |
+| Changes? | never | every time a doc is re-encrypted |
+| Secret? | no | no |
+
+**Why the salt must stay fixed.** It is an input to key derivation. The key is
+never stored, so each unlock re-creates it from passphrase + salt + `vaultKdf`. A
+different salt would turn the same passphrase into a different key, and nothing
+already encrypted could be opened. Its job is to make each user's key unique, so
+two users with the same passphrase get different keys. It also stops an attacker
+from using one precomputed table against every user.
+
+**Why the nonce must keep changing.** The key never changes, so the nonce is the
+only thing that keeps two encryptions apart. XSalsa20 builds its keystream from
+key + nonce. Two messages sealed with the same pair share a keystream, so XOR-ing
+the ciphertexts gives the XOR of the plaintexts, and the Poly1305 tag can then be
+forged. A fresh random 24-byte nonce per call makes a repeat negligible however
+many saves a user makes.
+
+**Why `encryptString` returns the nonce.** The nonce is an *input* to encryption,
+but the function creates it internally (`randombytes_buf(24)`), so the caller
+would otherwise never know it. Decryption needs the exact same nonce:
+`crypto_secretbox_open_easy(ciphertext, nonce, key)`. A different nonce gives a
+different keystream, so the tag check fails and decryption throws. Returning
+`{ nonce, ciphertext }` together means the caller cannot store one and lose the
+other. Storing the nonce in plain sight is safe because, like the salt, it only
+has to be unique, not secret. The key is the only secret.
+
+What this looks like for one user over time:
+
+```
+setup     salt S (fixed)  → key K (fixed, memory only)
+          verifier   secretbox("vault-ok", K, nonce N1)  → stored once, never rewritten
+doc A     save #1    secretbox(textA,      K, nonce N2)
+          save #2    secretbox(textA',     K, nonce N3)  → replaces N2 in MarkdownDoc.nonce
+doc B     save #1    secretbox(textB,      K, nonce N4)
+```
+
+Each doc keeps only the nonce from its latest save, which is all decryption needs.
+The verifier's nonce is the one nonce that never changes, but only because the
+verifier is encrypted once and never again. The rule still holds there: one
+nonce per encryption.
+
+### 3.9 Re-encrypting on every save: why it is cheap and necessary
+
+Every debounced auto-save of an encrypted doc re-encrypts the **whole** document
+with a **new** nonce, even after a one-character edit (`persistChange` →
+`encryptContent`). That sounds expensive. It isn't, and there is no safe shortcut.
+
+#### Why it is cheap
+
+Measured with the project's `libsodium-wrappers-sumo` in Node on the dev machine,
+using the same calls as `encryptString` (random nonce → `crypto_secretbox_easy` →
+base64):
+
+| Document size | Encrypt + base64, per save |
+| --- | --- |
+| 10 KB (a long note) | ~0.5 ms |
+| 100 KB (a very long doc) | ~1 ms |
+| 1 MB (extreme) | ~9 ms |
+| *For comparison:* Argon2id key derivation (`INTERACTIVE`) | ~120 ms |
+
+The browser runs the WASM build, which should land in the same range. These
+numbers were not measured in a browser.
+
+- **The slow step is not in the save path.** Argon2id is slow and memory-hungry on
+  purpose, to make passphrase guessing expensive. It runs only at setup and unlock.
+  After that the key sits in `keyRef`, and a save runs only XSalsa20-Poly1305, a
+  cipher built for speed.
+- **The debounce limits how often it runs.** `AUTO_SAVE_DELAY = 1500` fires a save
+  only after a 1.5 s pause in typing, not per keystroke. At 100 KB that is about
+  1 ms of work per pause.
+- **The network costs far more than the crypto.** Plaintext docs already send their
+  full content on every save. Encryption adds only the base64 overhead (~33%
+  larger payload) and the 16-byte tag. The HTTP round trip dwarfs the encryption.
+
+#### Why it is necessary
+
+- **Changing anything needs a new nonce.** Re-sealing edited text under the old
+  nonce would reuse the keystream for two different plaintexts (§3.8), which
+  breaks confidentiality. A new nonce gives a new keystream for the whole message,
+  so every byte's ciphertext changes anyway.
+- **The tag covers the whole ciphertext.** Poly1305 authenticates the entire blob,
+  so you cannot patch one region and keep a valid tag. Patching would also give
+  up tamper detection, which is what makes a wrong key or modified data fail
+  loudly.
+- **Partial updates need a different design.** Splitting a doc into chunks (each
+  with its own nonce and tag), or storing encrypted diffs, would allow
+  incremental saves. But it adds chunk bookkeeping, ordering and integrity across
+  chunks, and leaks which parts changed. That is only worth it for very large
+  documents ([§12](#12-known-limitations) item 5).
+
 ---
 
-## 4. The three runtime flows
+## 4. The runtime flows
+
+### Baseline — the editor with no encryption
+
+Everything in this section is layered on top of the plain editor, and plaintext
+docs still follow this path unchanged.
+
+The editor ([`app/(private)/(user)/editor/page.tsx`](<../app/(private)/(user)/editor/page.tsx>))
+is tabbed: one tab per `MarkdownDoc`, a textarea on the left, a `react-markdown`
+preview on the right. Two pieces of state matter:
+
+| State | Holds |
+| --- | --- |
+| `docs[]` | Every doc as the server returned it, sorted by `updatedAt` desc. |
+| `markdown` | The plaintext buffer bound to the textarea for the active tab. |
+
+```
+LOAD     GET /api/markdown → docs[]; open docs[0]; markdown = docs[0].content
+         (no docs at all → POST a starter doc seeded with DEFAULT_MARKDOWN)
+
+EDIT     each keystroke: markdown = value; restart a 1.5 s debounce timer
+         timer fires → persistChange(value)
+                       → optimistic update of docs[]
+                       → PUT /api/markdown { id, title, content, encrypted: false, nonce: null }
+
+SWITCH   flush the pending timer (await persistChange) → activateDoc(target)
+NEW TAB  flush the pending timer → POST /api/markdown { title: "markdown-N", content: "" }
+CLOSE    DELETE /api/markdown?id=…   (closing the last tab creates a fresh one)
+```
+
+The server scopes every write to its owner with
+`findOneAndUpdate({ _id: id, user: auth.userId }, …)`; the `user` clause in the
+filter *is* the authorization check. For a plaintext doc, `content` in MongoDB
+is exactly what the user typed.
+
+The vault changes three things about this path: what `persistChange` sends, what
+`activateDoc` puts into `markdown`, and whether the textarea is rendered at all.
 
 ### Flow 1 — Enable vault (one-time)
 
+Setup is only reachable from the **Encrypt** button. The dialog therefore always
+leads to **two encryptions with the same key**. First comes the verifier, then the
+document whose Encrypt click opened the dialog.
+
 ```
-User picks/generates passphrase (entered twice, zxcvbn-gated)
+Click "Encrypt" (no vault yet) → pendingEncryptRef = true → VaultSetupDialog
+User picks/generates passphrase (entered twice, zxcvbn ≥ 3, loss checkbox ticked)
+
+setup(passphrase)                                          hooks/useVault.tsx
    │  (browser)
-   ├─ generateSalt()
-   ├─ deriveKey(passphrase, salt, INTERACTIVE)   ──▶ key (memory)
-   ├─ makeVerifier(key)                          ──▶ { nonce, ciphertext }
-   │
-   └─ POST /api/vault  { vaultSalt, vaultKdf, vaultVerifier }   ← only these leave
-                        (never the passphrase or key)
-Server: stores the three fields, sets vaultEnabled = true. Vault left unlocked.
+   ├─ generateSalt()                             ──▶ 16 random bytes
+   ├─ defaultKdfParams()                         ──▶ { opsLimit, memLimit, alg }
+   ├─ deriveKey(passphrase, salt, kdf)           ──▶ 32-byte key (memory)
+   ├─ ENCRYPTION #1  makeVerifier(key)
+   │     = encryptString("vault-ok", key)        ──▶ { nonce₁, ciphertext₁ }
+   ├─ POST /api/vault  { vaultSalt, vaultKdf, vaultVerifier }   ← only these leave
+   │                    (never the passphrase or key)
+   │     Server: 409 if already enabled; else stores the three fields and sets
+   │     vaultEnabled = true                                    → User
+   └─ keyRef.current = key, isUnlocked = true   (vault left unlocked)
+
+dialog onComplete → handleVaultReady()                     editor/page.tsx
+   └─ pendingEncryptRef is set → clear it → enableEncryptionForActive()
+        ├─ ENCRYPTION #2  encryptContent(markdown)
+        │     = encryptString(markdown, key)     ──▶ { nonce₂, ciphertext₂ }
+        ├─ local state: encrypted = true, content = ciphertext₂, nonce = nonce₂
+        └─ PUT /api/markdown { id, title, content: ciphertext₂,
+                               encrypted: true, nonce: nonce₂ }  → MarkdownDoc
 ```
+
+There is no separate document cipher. `encryptContent` checks that the key is in
+memory and calls the same `encryptString` that seals `"vault-ok"`
+([`lib/vault/crypto.ts`](../lib/vault/crypto.ts)):
+
+1. `randombytes_buf(24)`: a fresh random nonce.
+2. `from_string(plaintext)`: the text as UTF-8 bytes.
+3. `crypto_secretbox_easy(bytes, nonce, key)`: XSalsa20 encryption plus a 16-byte
+   Poly1305 tag, so the ciphertext is always the plaintext length + 16 bytes.
+4. Both values are base64-encoded (ORIGINAL variant) and returned as
+   `{ nonce, ciphertext }`.
+
+| | #1 Verifier | #2 Document |
+|---|---|---|
+| Plaintext | `"vault-ok"` (fixed) | the doc's markdown |
+| Key | the vault key | the same key |
+| Nonce | fresh random | fresh random, different from #1 |
+| Request | `POST /api/vault` | `PUT /api/markdown` |
+| Stored in | `User.vaultVerifier.{nonce, ciphertext}` | `MarkdownDoc.content` + `MarkdownDoc.nonce` |
+| How often | once, ever | now, and again on every auto-save ([Flow 3](#flow-3--save--read-an-encrypted-entry)) |
+
+**Why one key is safe for all of these.** XSalsa20-Poly1305 stays safe under one
+key only while no nonce repeats. Two messages sealed with the same key and nonce
+leak the XOR of their plaintexts, and the Poly1305 tag can then be forged. Each
+call draws a new random 24-byte nonce, which makes a repeat negligible however
+many saves a user makes. That is why the verifier and every save of every doc
+can share one key.
+
+The two requests are separate and not atomic. The verifier is stored before any
+document is touched. If the `PUT` fails, the vault exists but that doc stays
+plaintext on the server. The local state is not rolled back, though: it already
+says `encrypted: true`, so the tab shows "Encrypted" while the server still holds
+plaintext. The next auto-save goes through the encrypted branch of
+`persistChange` and fixes this. Until then the UI and the database disagree.
 
 ### Flow 2 — Unlock (per session)
 
@@ -234,6 +665,8 @@ User types passphrase
 ```
 
 A page refresh clears the key (memory-only) → user re-enters the passphrase.
+Why the verifier check is sound, and what each failure path means, is covered in
+[§3.4](#34-the-verifier-how-unlock-is-checked-without-the-server).
 
 ### Flow 3 — Save / read an encrypted entry
 
@@ -251,6 +684,44 @@ READ (open/switch to an encrypted tab):
 > **Note on auto-save:** every save re-encrypts the whole content with a **fresh
 > nonce**, so the stored ciphertext changes on each keystroke-batch. This is
 > correct and required (nonces are never reused); it is not a bug.
+
+> **Locked docs are never auto-saved.** If the active doc is encrypted and the
+> vault is locked, `persistChange` returns early, so the stored ciphertext can't
+> be overwritten by the empty locked buffer.
+
+### Flow 4 — Turn encryption on or off for one doc
+
+```
+Any toggle click while GET /api/vault is in flight → ignored (button disabled)
+
+Click "Encrypt" on a plaintext tab → handleToggleEncryption()
+   ├─ vault not set up → pendingEncrypt = true → open the setup dialog   (Flow 1)
+   ├─ vault locked     → pendingEncrypt = true → open the unlock dialog  (Flow 2)
+   └─ unlocked         → enableEncryptionForActive()
+                            cancel any pending auto-save
+                            encrypt the current `markdown` buffer
+                            PUT { content: ciphertext, encrypted: true, nonce }
+
+Setup or unlock succeeds → handleVaultReady()
+   ├─ active doc already encrypted → decrypt it into the editor
+   └─ pendingEncrypt set            → clear it, then enableEncryptionForActive()
+
+Click "Encrypted" on an encrypted tab → handleToggleEncryption()
+   ├─ doc locked   → open the unlock dialog (Flow 2); nothing is saved
+   └─ doc unlocked → open VaultDisableDialog
+                       user must type "confirm" → disableEncryptionForActive()
+                         cancel any pending auto-save
+                         PUT { content: <current markdown buffer>, encrypted: false, nonce: null }
+                         (the server clears `nonce`)
+```
+
+Encryption is opt-in per doc, so a user with a vault can hold plaintext and
+encrypted docs side by side. Turning encryption off writes whatever is in the
+`markdown` buffer as plaintext, so it is only safe while the doc is decrypted on
+screen. The toggle routes a locked doc to the unlock dialog, and
+`disableEncryptionForActive()` itself refuses to run while locked, so an empty
+buffer can never overwrite the ciphertext (see
+[§12.1](#121-bugs-fixed-since-v1)).
 
 ---
 
@@ -274,7 +745,64 @@ vaultVerifier: {                 // sealed "vault-ok" for offline passphrase che
 }
 ```
 
+Field by field:
+
+| Field | Written | Read | Notes |
+| --- | --- | --- | --- |
+| `vaultEnabled` | Once, by `POST /api/vault` (→ `true`) | `GET /api/vault` → `isSetup`; `/api/analytics` (dashboard card); admin analytics (`vaultUsers` count) | Nothing ever sets it back to `false`; there is no "disable vault" endpoint. |
+| `vaultSalt` | Once, at setup | Every unlock | 16 random bytes, base64. Never changes for the life of the vault; a new salt would derive a new key and orphan every encrypted doc. |
+| `vaultKdf.opsLimit` | Once, at setup | Every unlock | `2` at current defaults (`OPSLIMIT_INTERACTIVE`). |
+| `vaultKdf.memLimit` | Once, at setup | Every unlock | `67108864` (64 MiB) at current defaults. |
+| `vaultKdf.alg` | Once, at setup | Every unlock | `2` = `ALG_ARGON2ID13`. |
+| `vaultVerifier.nonce` | Once, at setup | Every unlock | 24 random bytes, base64. |
+| `vaultVerifier.ciphertext` | Once, at setup | Every unlock | `"vault-ok"` (8 bytes) + 16-byte Poly1305 tag = 24 bytes, base64. See §3.4. |
+
+Just as important is what is **not** stored: no passphrase, no hash of it, no
+derived key, no recovery copy. That absence is what makes "we cannot decrypt,
+and we cannot reset" true.
+
+`GET /api/auth/me` deliberately projects the vault fields **out**;
+`GET /api/vault` is the only route that serves them.
+
 The existing bcrypt login-password hashing and every other field are **unchanged**.
+
+#### Why these fields live on `User` and not on `MarkdownDoc`
+
+They describe **the key**, not any document. The vault model is
+*one passphrase → one key → every encrypted doc*, so the salt, KDF parameters
+and verifier are facts about the user's vault. The facts about how one doc's
+content was sealed already live on `MarkdownDoc`.
+
+| Fields | Describe | How many |
+| --- | --- | --- |
+| `vaultEnabled`, `vaultSalt`, `vaultKdf`, `vaultVerifier` | How to derive and check the user's single key | One per user |
+| `MarkdownDoc.encrypted`, `MarkdownDoc.nonce` | How this doc's content was sealed | One per doc; the nonce changes on every save |
+
+Putting the key's fields on `MarkdownDoc` instead would break in four ways:
+
+1. **The vault exists before any encrypted doc does.** Setup runs on the first
+   click of **Encrypt**, before that doc is encrypted. A user can also have a
+   vault and zero encrypted docs (§3.4).
+2. **Deleting a doc would delete the vault.** If one doc held the salt and
+   verifier, closing that tab would leave every other encrypted doc unreadable.
+3. **Copies drift.** Copying the same salt, parameters and verifier onto every
+   doc gives N copies of one fact, with nothing keeping them in sync. A partial
+   write or a later parameter change could leave docs disagreeing about how to
+   derive the key.
+4. **A salt per doc changes the feature.** Different salts mean different keys:
+   one Argon2id run (~64 MB) per doc instead of one per session, and no single
+   "unlock the vault" moment. That is per-note passwords, a different feature.
+
+**`User` versus a separate `Vault` collection.** A one-to-one collection
+`Vault { user, salt, kdf, verifier }` would also be correct, and it would keep
+vault material off a widely read document. Keeping the fields on `User` means
+`/api/vault` needs no extra query, since `requireAuth` already loads the user on
+every request. The cost is that any route returning user data must keep the
+vault fields out, which is why `/api/auth/me` projects them away explicitly.
+
+Why the KDF parameters in particular are stored per user, rather than
+hardcoded, is covered in
+[§3.7](#37-kdf-agility-why-the-cost-parameters-are-stored-per-user).
 
 ### 5.2 `MarkdownDoc` — [`models/MarkdownDoc.ts`](../models/MarkdownDoc.ts)
 
@@ -286,6 +814,28 @@ encrypted: Boolean        // default false
 nonce:     String | null  // base64 24-byte nonce; only set when encrypted
 // content: for plaintext docs = raw markdown; for encrypted docs = base64 ciphertext
 ```
+
+How each field reads in the two modes:
+
+| Field | Plaintext doc | Encrypted doc |
+| --- | --- | --- |
+| `user` | Owner's ObjectId | Owner's ObjectId |
+| `title` | Plaintext | **Still plaintext** (see D3) |
+| `content` | Raw markdown | base64 XSalsa20-Poly1305 ciphertext (plaintext length + 16-byte tag) |
+| `encrypted` | `false` | `true` |
+| `nonce` | `null` | base64 24-byte nonce for `content`; a fresh one on every save |
+| `createdAt` / `updatedAt` | Set as usual | Set as usual |
+
+Note the shape difference from `User`. The verifier is one **nested**
+`{ nonce, ciphertext }` object (a Mongoose nested path, not a subdocument: it
+has no schema or `_id` of its own), but a doc stores the same pair as **two
+sibling fields**: `content` holds the ciphertext and `nonce` sits beside it. The
+editor reassembles them at the call site:
+`decryptContent({ nonce: doc.nonce ?? "", ciphertext: doc.content })`.
+
+Other readers rely only on the plaintext metadata. `/api/analytics` counts
+encrypted docs (`{ encrypted: true }`) and lists recent ones with
+`.select("title updatedAt encrypted")`, never touching `content`.
 
 Existing plaintext documents are unaffected: `encrypted` defaults to `false`, so
 they continue down the original plaintext path with **zero migration**.
@@ -362,7 +912,9 @@ Session-scoped React context that owns the key lifecycle.
 - **Never persisted:** the key/passphrase are never written to `localStorage`
   (persistent, XSS-readable) or cookies (sent to server). Memory only.
 - **Cleared automatically:** on logout / user switch the key is dropped; on `lock()`
-  the key buffer is zeroed (`fill(0)`) before the reference is released.
+  the key buffer is zeroed (`fill(0)`) before the reference is released. Nothing
+  in the UI calls `lock()` yet, so in practice the key lives until logout or a
+  page refresh.
 - **Mounted at:** [`app/(private)/(user)/layout.tsx`](<../app/(private)/(user)/layout.tsx>)
   so the unlocked key survives navigation between the editor and other user pages
   within a session.
@@ -387,12 +939,21 @@ and its dictionary are **dynamically imported** on first use to keep them out of
 the initial editor bundle. `MIN_VAULT_SCORE = 3` (out of 0–4); weaker passphrases
 are rejected at creation because there is no reset.
 
+It loads `@zxcvbn-ts/language-common` (shared dictionary and keyboard-adjacency
+graphs) and `@zxcvbn-ts/language-en` (English dictionary and feedback
+translations). Without `language-en`, the feedback comes back as raw i18n keys
+such as `topTen`, and the setup dialog would show those to the user.
+
+This gate is one of the two bounds on offline guessing against the verifier
+(§3.4); the other is Argon2id's per-guess cost.
+
 ### 7.3 UI components
 
 | Component | File | Responsibility |
 | --- | --- | --- |
 | `VaultSetupDialog` | `editor/_components/vault-setup-dialog.tsx` | One-time setup: choose/generate passphrase, confirm twice, live strength meter, the "no reset / permanent loss" warning + explicit acknowledgement checkbox, copy/generate buttons. |
 | `VaultUnlockDialog` | `editor/_components/vault-unlock-dialog.tsx` | Enter passphrase → `unlock()`; "Incorrect passphrase" on failure; Enter-to-submit. |
+| `VaultDisableDialog` | `editor/_components/vault-disable-dialog.tsx` | Confirms turning encryption off: warns the doc will be stored as plaintext; the button stays disabled until the user types `confirm`. |
 | Editor integration | `editor/page.tsx` | Per-tab encrypt toggle, encrypt-on-save, decrypt-on-load, locked overlay, encrypted tab indicator (lock icon). |
 
 ### 7.4 Editor state handling (the tricky part)
@@ -407,9 +968,15 @@ encrypted docs). Key handlers:
 - `persistChange(content, title?)` — auto-save: encrypted docs are encrypted first
   (fresh nonce) then `PUT`; **guarded** so a locked doc is never clobbered with an
   empty buffer.
-- `handleToggleEncryption()` — enabling requires an unlocked vault; if not set up →
-  open setup; if locked → open unlock; a **pending-encrypt ref** re-runs the encrypt
-  once the vault becomes available.
+- `handleToggleEncryption()` — ignored while vault status is loading. Enabling
+  requires an unlocked vault; if not set up → open setup; if locked → open unlock;
+  a **pending-encrypt ref** re-runs the encrypt once the vault becomes available.
+  Disabling a locked doc opens unlock; disabling an unlocked one opens the
+  type-`confirm` dialog.
+- `cancelPendingSave()` — both toggle directions clear the debounce timer first.
+  A pending `persistChange` closure holds the pre-toggle `docs` and would
+  otherwise overwrite the toggle's write; `markdown` already has the latest text,
+  so dropping it loses nothing.
 - `handleVaultReady()` — after setup/unlock: decrypt the active doc directly (the
   key is set synchronously by `unlock()`), then run any deferred encrypt.
 
@@ -427,6 +994,7 @@ encrypted docs). Key handlers:
 | `app/api/vault/route.ts` | Thin pass-through for vault status (GET) and one-time setup (POST). No crypto. |
 | `app/(private)/(user)/editor/_components/vault-setup-dialog.tsx` | Setup UX with strength gate + unavoidable warning. |
 | `app/(private)/(user)/editor/_components/vault-unlock-dialog.tsx` | Unlock UX; client-side verifier check. |
+| `app/(private)/(user)/editor/_components/vault-disable-dialog.tsx` | Type-`confirm` gate before a doc is re-saved as plaintext. |
 | `docs/ENCRYPTED_VAULT.md` | This document. |
 
 ### Modified files
@@ -449,6 +1017,7 @@ encrypted docs). Key handlers:
 | `libsodium-wrappers-sumo` | dep | Argon2id + secretbox (the `-sumo` build includes Argon2id). WASM; dynamically imported. |
 | `@zxcvbn-ts/core` | dep | Passphrase strength scoring (v4 API). |
 | `@zxcvbn-ts/language-common` | dep | Dictionary + adjacency graphs for zxcvbn. |
+| `@zxcvbn-ts/language-en` | dep | English dictionary + feedback translations for zxcvbn. |
 | `@types/libsodium-wrappers-sumo` | dev | TypeScript types. |
 
 Both libraries are **lazy/dynamically imported** inside client code so they never
@@ -477,7 +1046,7 @@ WASM on low-end devices (~1 s+). `INTERACTIVE` (~64 MB, ~142 ms measured) keeps
 unlock snappy while remaining memory-hard.
 
 **Decision:** ship `INTERACTIVE`, but **store the KDF params** on the user so the
-cost can be raised later without breaking existing vaults.
+cost can be raised later without breaking existing vaults (see §3.7).
 
 ### D3 — Titles stay plaintext
 
@@ -537,9 +1106,36 @@ base64 ciphertext with a `nonce`, and no plaintext should appear.
    a time. There is no bulk/transactional operation across many docs (relevant
    mainly to future rotation).
 5. **Full-content re-encryption per save.** Each auto-save re-encrypts the entire
-   content (correct, but O(size) per keystroke-batch). Fine for notes; not tuned
-   for very large documents.
+   content (correct, but O(size) per keystroke-batch). Fine for notes (about 1 ms
+   for 100 KB); not tuned for very large documents. See
+   [§3.9](#39-re-encrypting-on-every-save-why-it-is-cheap-and-necessary).
 6. **Refresh = re-unlock.** By design; there is no "remember unlock" option yet.
+7. **No manual lock.** `lock()` exists in `VaultProvider` but no UI calls it, and
+   there is no idle auto-lock. The key stays in memory until logout or refresh.
+8. **Unlock attempts are unmetered.** There is no server to rate-limit, and the
+   client adds no backoff. Argon2id's cost is the only brake (see §3.4).
+
+### 12.1 Bugs fixed since v1
+
+All in `app/(private)/(user)/editor/page.tsx`.
+
+1. **Clicking "Encrypted" while the doc was locked wiped it.** The toggle stayed
+   clickable behind the locked overlay and called `disableEncryptionForActive()`,
+   which saved the `markdown` buffer — `""` while locked — as plaintext, replacing
+   the ciphertext. *Fix:* the toggle now opens the unlock dialog for a locked doc,
+   and `disableEncryptionForActive()` returns early while `activeLocked` or
+   `!isUnlocked`.
+2. **A pending auto-save could silently undo "Encrypt".** Typing and then
+   clicking **Encrypt** within 1.5 s let the still-pending timer fire a
+   `persistChange` that had captured the old `docs` (doc still
+   `encrypted: false`) and `PUT` the plaintext over the ciphertext. *Fix:* both
+   toggle directions call `cancelPendingSave()` before writing.
+3. **The editor didn't wait for vault status.** Before `GET /api/vault` resolved,
+   `isSetup` read `false`, so a fast **Encrypt** click opened the setup dialog
+   for an existing vault and ended in a `409`. *Fix:* the toggle is disabled
+   while `useVault().isLoading`, and the handler returns early.
+4. **No confirmation before turning encryption off.** *Fix:* the new
+   `VaultDisableDialog` requires typing `confirm` first.
 
 ---
 
@@ -584,8 +1180,13 @@ client-side to render the tab bar and a fallback label while locked (e.g.
 
 ### 13.4 KDF hardening & agility
 
-- Offer/raise to `MODERATE` for high-sensitivity users; auto-upgrade params on next
-  unlock (re-derive + re-seal verifier) since params are already stored per user.
+- Offer/raise to `MODERATE` for high-sensitivity users. *New* vaults can pick up
+  new parameters today (§3.7). Moving an *existing* vault onto them is **not** a
+  matter of re-deriving and re-sealing the verifier: new parameters produce a
+  new key, so every encrypted doc must be re-encrypted too, which is the same
+  work as passphrase rotation (§13.1(a)). With the wrapped-master-key design
+  (§13.1(b)) it shrinks to re-wrapping one blob, and could then run
+  automatically on unlock.
 - Feed `userInputs` (email/username) into zxcvbn to penalize personal-info
   passphrases.
 
@@ -620,8 +1221,9 @@ client-side to render the tab bar and a fallback label while locked (e.g.
    encrypted.
 4. **After a refresh / new session:** opening an encrypted doc shows a locked
    overlay — click **Unlock vault**, enter the passphrase, and it decrypts.
-5. To turn encryption off for a doc, click **Encrypted** → it is re-saved as
-   plaintext.
+5. To turn encryption off for a doc, click **Encrypted**, type `confirm`, and
+   confirm → it is re-saved as plaintext. If the doc is locked, you are asked
+   to unlock it first.
 
 ### For a developer
 

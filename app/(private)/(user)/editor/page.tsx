@@ -12,6 +12,7 @@ import axiosInstance from '@/lib/axiosInstance';
 import { useVault } from '@/hooks/useVault';
 import { VaultSetupDialog } from './_components/vault-setup-dialog';
 import { VaultUnlockDialog } from './_components/vault-unlock-dialog';
+import { VaultDisableDialog } from './_components/vault-disable-dialog';
 
 type MarkdownDoc = {
   _id: string;
@@ -24,7 +25,13 @@ type MarkdownDoc = {
 const AUTO_SAVE_DELAY = 1500;
 
 export default function MarkdownEditorPage() {
-  const { isSetup, isUnlocked, encryptContent, decryptContent } = useVault();
+  const {
+    isSetup,
+    isUnlocked,
+    isLoading: vaultLoading,
+    encryptContent,
+    decryptContent,
+  } = useVault();
 
   const [docs, setDocs] = useState<MarkdownDoc[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
@@ -38,6 +45,7 @@ export default function MarkdownEditorPage() {
   // vault dialogs
   const [setupOpen, setSetupOpen] = useState(false);
   const [unlockOpen, setUnlockOpen] = useState(false);
+  const [disableOpen, setDisableOpen] = useState(false);
   // If the user asked to encrypt while locked/unset, remember to do it once the
   // vault becomes available.
   const pendingEncryptRef = useRef(false);
@@ -205,10 +213,21 @@ export default function MarkdownEditorPage() {
 
   // ---- Encryption toggle ----
 
+  // Drop a pending auto-save before toggling: its persistChange closure holds the
+  // pre-toggle `docs` and would overwrite the toggle's write. `markdown` already
+  // has the latest text, so nothing is lost.
+  const cancelPendingSave = () => {
+    if (saveTimerRef.current) {
+      clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+  };
+
   const enableEncryptionForActive = async () => {
     if (!activeId) return;
     const doc = docs.find((d) => d._id === activeId);
     if (!doc) return;
+    cancelPendingSave();
     try {
       // markdown holds the current plaintext for the active doc.
       const blob = await encryptContent(markdown);
@@ -244,7 +263,9 @@ export default function MarkdownEditorPage() {
     if (!activeId) return;
     const doc = docs.find((d) => d._id === activeId);
     if (!doc) return;
-    // markdown already holds decrypted plaintext (doc must be unlocked to reach here).
+    // While locked `markdown` is "", so saving it would wipe the ciphertext.
+    if (activeLocked || !isUnlocked) return;
+    cancelPendingSave();
     setDocs((prev) =>
       prev.map((d) =>
         d._id === activeId
@@ -276,8 +297,15 @@ export default function MarkdownEditorPage() {
   const handleToggleEncryption = async () => {
     const doc = docs.find((d) => d._id === activeId);
     if (!doc) return;
+    // Until /api/vault answers, isSetup reads false even for existing vaults.
+    if (vaultLoading) return;
     if (doc.encrypted) {
-      await disableEncryptionForActive();
+      // Must be decrypted on screen before it can be saved as plaintext.
+      if (activeLocked || !isUnlocked) {
+        setUnlockOpen(true);
+        return;
+      }
+      setDisableOpen(true);
       return;
     }
     // Enabling requires an unlocked vault.
@@ -529,12 +557,15 @@ export default function MarkdownEditorPage() {
           {/* encryption toggle */}
           <button
             onClick={handleToggleEncryption}
+            disabled={vaultLoading}
             title={
               isEncrypted
-                ? "Encrypted end-to-end. Click to turn off and store as plaintext."
+                ? activeLocked
+                  ? "Encrypted end-to-end. Unlock the vault to change this."
+                  : "Encrypted end-to-end. Click to turn off and store as plaintext."
                 : "Encrypt this document end-to-end (only you can read it)."
             }
-            className={`flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border transition-colors ${
+            className={`flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
               isEncrypted
                 ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30 hover:bg-emerald-500/25'
                 : 'bg-white/5 text-zinc-400 border-white/10 hover:bg-white/10'
@@ -630,6 +661,12 @@ export default function MarkdownEditorPage() {
         open={unlockOpen}
         onOpenChange={setUnlockOpen}
         onUnlocked={handleVaultReady}
+      />
+      <VaultDisableDialog
+        open={disableOpen}
+        onOpenChange={setDisableOpen}
+        docTitle={activeDoc?.title || 'Untitled'}
+        onConfirm={disableEncryptionForActive}
       />
     </div>
   );
